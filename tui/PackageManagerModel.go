@@ -4,6 +4,7 @@ package tui
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 )
@@ -14,6 +15,7 @@ type PackageManagerModel struct {
 	SelectedPackage   int
 	SelectedDetails   *PackageDetails
 	DetailsCache      map[string]PackageDetails
+	detailSeq         int
 	Loading           bool
 	PopupActive       bool
 	Mode              FilterMode
@@ -60,11 +62,27 @@ func (pm PackageManagerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		pm.SelectedDetails = nil
 		return pm, nil
 
+	case detailDebounceMsg:
+		// Ignore ticks from packages we already scrolled past
+		if msg.seq != pm.detailSeq || len(pm.InstalledPackages) == 0 {
+			return pm, nil
+		}
+		cur := pm.InstalledPackages[pm.SelectedPackage]
+		if cached, ok := pm.DetailsCache[cur.Name]; ok {
+			pm.SelectedDetails = &cached
+			return pm, nil
+		}
+		return pm, FetchPackageDetails(cur)
+
 	case PackageDetailsMsg:
 		if len(msg.Details) > 0 {
 			d := msg.Details[0]
-			pm.SelectedDetails = &d
 			pm.DetailsCache[d.Name] = d
+
+			// Only update the visible right-hand pane if we are still on this package
+			if len(pm.InstalledPackages) > 0 && pm.InstalledPackages[pm.SelectedPackage].Name == d.Name {
+				pm.SelectedDetails = &d
+			}
 		}
 		return pm, nil
 
@@ -316,12 +334,19 @@ func (pm PackageManagerModel) onFilterChanged() (tea.Model, tea.Cmd) {
 }
 
 func (pm *PackageManagerModel) fetchOrCacheDetails(pkg Package) tea.Cmd {
+	// Invalidate any pending timer from a previous cursor position
+	pm.detailSeq++
+
 	if cached, ok := pm.DetailsCache[pkg.Name]; ok {
 		pm.SelectedDetails = &cached
 		return nil
 	}
+
 	pm.SelectedDetails = nil
-	return FetchPackageDetails(pkg)
+	seq := pm.detailSeq
+	return tea.Tick(detailDebounceDelay, func(time.Time) tea.Msg {
+		return detailDebounceMsg{seq: seq}
+	})
 }
 
 func (pm *PackageManagerModel) applyFilter() {
@@ -362,18 +387,18 @@ func (pm *PackageManagerModel) applyFilter() {
 }
 
 func (pm *PackageManagerModel) updateStatus() {
-	scope := "ALL [PACMAN + AUR]"
+	scope := "[ AUR, PACMAN ]"
 	switch pm.Mode {
 	case FilterAUR:
-		scope = "AUR ONLY"
+		scope = "[ AUR ]"
 	case FilterPacman:
-		scope = "PACMAN ONLY"
+		scope = "[ PACMAN ]"
 	case FilterInstalled:
-		scope = "INSTALLED ONLY"
+		scope = "[ INSTALLED ]"
 	case FilterUpdates:
-		scope = "UPDATES AVAILABLE"
+		scope = "[ UPDATE AVAILABLE ]"
 	}
-	pm.Status = fmt.Sprintf("%s | Showing %d / %d", scope, len(pm.InstalledPackages), len(pm.AllPackages))
+	pm.Status = fmt.Sprintf("%s | %d / %d pkgs", scope, len(pm.InstalledPackages), len(pm.AllPackages))
 }
 
 func (pm PackageManagerModel) View() tea.View {
@@ -384,11 +409,8 @@ func (pm PackageManagerModel) View() tea.View {
 	var b strings.Builder
 
 	// Header + Legend
-	fmt.Fprintf(&b, "%sPackage Source%s | %s  (%sInstalled%s • %sUpdate Available%s • %s%s%sAUR)\n",
-		ansiBold, ansiReset, pm.Status,
-		ansiPink, ansiReset,
-		ansiPurple, ansiReset,
-		ansiBlue, archLogo, ansiReset)
+	fmt.Fprintf(&b, "%sSource Repositories%s | %s\n",
+		ansiBold, ansiReset, pm.Status)
 
 	// Search bar
 	if pm.Searching {
@@ -398,6 +420,10 @@ func (pm PackageManagerModel) View() tea.View {
 	} else {
 		b.WriteString("Search: (press '/' to filter packages)\n")
 	}
+
+	fmt.Fprintf(&b, "\n%sInstalled%s • %sUpdate Available%s • %s%s%sAUR\n", ansiPink, ansiReset,
+		ansiPurple, ansiReset,
+		ansiBlue, archLogo, ansiReset)
 
 	b.WriteString(divider + "\n")
 
@@ -427,14 +453,13 @@ func (pm PackageManagerModel) View() tea.View {
 	}
 
 	// Side-by-side split: left pane (package names only), right pane (full details)
-	// Header/search/dividers/footer consume 5 lines total
-	visibleRows := max(6, height-5)
+	// Header/search/legend/dividers/footer consume 5 lines total
+	visibleRows := max(8, height-7)
 
 	leftWidth := 34
 	if width < 85 {
 		leftWidth = width / 3
 	}
-	// Right pane width after leftWidth + " │ " (3 chars)
 	rightWidth := max(24, width-leftWidth-3)
 
 	start := 0

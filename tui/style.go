@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -14,6 +15,8 @@ const (
 	ansiBold   = "\x1b[1m"
 	ansiReset  = "\x1b[0m"
 )
+
+const detailDebounceDelay = 120 * time.Millisecond
 
 type FilterMode int
 

@@ -1,5 +1,9 @@
 package tui
 
+type detailDebounceMsg struct {
+	seq int
+}
+
 type packageErrMsg struct {
 	Bin  string   `json:"bin"`
 	Args []string `json:"args"`
