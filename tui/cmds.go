@@ -10,148 +10,148 @@ import (
 	tea "charm.land/bubbletea/v2"
 )
 
-type packageErrMsg struct {
-	Bin  string   `json:"bin"`
-	Args []string `json:"args"`
-	Err  error    `json:"err"`
-}
-
-type InstalledPackagesMsg struct {
-	Package []Package `json:"package"`
-}
-
-type Package struct {
-	Name    string `json:"name"`
-	Version string `json:"version"`
-}
-
-type PackageDetails struct {
-	Name          string   `json:"name"`
-	Version       string   `json:"version"`
-	Description   string   `json:"description"`
-	Architecture  string   `json:"architecture"`
-	URL           string   `json:"url"`
-	Licenses      []string `json:"licenses"`
-	Groups        []string `json:"groups"`
-	Provides      []string `json:"provides"`
-	DependsOn     []string `json:"depends_on"`
-	OptionalDeps  []string `json:"optional_deps"`
-	RequiredBy    []string `json:"required_by"`
-	OptionalFor   []string `json:"optional_for"`
-	ConflictsWith []string `json:"conflicts_with"`
-	Replaces      []string `json:"replaces"`
-	InstalledSize string   `json:"installed_size"`
-	Packager      string   `json:"packager"`
-	BuildDate     string   `json:"build_date"`
-	InstallDate   string   `json:"install_date"`
-	InstallReason string   `json:"install_reason"`
-	InstallScript string   `json:"install_script"`
-	ValidatedBy   []string `json:"validated_by"`
-}
-
-type PackageDetailsMsg struct {
-	Details []PackageDetails `json:"details"`
-}
-
-// parseKeyValueBlock parses a single pacman/yay -Qi output block into a flat key-value map.
-func parseKeyValueBlock(block string) map[string]string {
-	fields := make(map[string]string)
-	var lastKey string
-
-	for line := range strings.SplitSeq(block, "\n") {
-		if strings.HasPrefix(line, " ") && lastKey != "" {
-			// Preserve newlines for Optional Deps since each entry has a description
-			if lastKey == "Optional Deps" {
-				fields[lastKey] += "\n" + strings.TrimSpace(line)
-			} else {
-				fields[lastKey] += " " + strings.TrimSpace(line)
-			}
-			continue
-		}
-
-		if before, after, ok := strings.Cut(line, ":"); ok {
-			key := strings.TrimSpace(before)
-			val := strings.TrimSpace(after)
-			fields[key] = val
-			lastKey = key
-		}
-	}
-	return fields
-}
-
-// parseSpaceList splits space-separated fields and converts "None" into an empty slice.
-func parseSpaceList(val string) []string {
-	if val == "" || val == "None" {
-		return []string{}
-	}
-	return strings.Fields(val)
-}
-
-// parseOptionalDeps splits newline-delimited optional dependencies cleanly.
-func parseOptionalDeps(val string) []string {
-	if val == "" || val == "None" {
-		return []string{}
-	}
-	lines := strings.Split(val, "\n")
-	deps := make([]string, 0, len(lines))
-	for _, l := range lines {
-		if trimmed := strings.TrimSpace(l); trimmed != "" {
-			deps = append(deps, trimmed)
-		}
-	}
-	return deps
-}
-
-// FetchInstalledPackages runs `<bin> -Q` (with optional extra flags like "-m" for AUR/foreign or "-e" for explicit)
-// and returns a slice of PackageSummary structs.
-func FetchInstalledPackages(bin string, flags ...string) tea.Cmd {
+// FetchUnifiedPackages merges official repo packages, AUR packages,
+// installed status, and pending updates without version backfilling overhead.
+func FetchUnifiedPackages() tea.Cmd {
 	return func() tea.Msg {
-		args := append([]string{"-Q"}, flags...)
-		cmd := exec.Command(bin, args...)
-		cmd.Env = append(os.Environ(), "LC_ALL=C")
+		// 1. Collect pending updates (`yay -Qu`)
+		updates := make(map[string]bool)
+		upCmd := exec.Command("yay", "-Qu")
+		upCmd.Env = append(os.Environ(), "LC_ALL=C")
+		if upOut, err := upCmd.Output(); err == nil {
+			scanner := bufio.NewScanner(bytes.NewReader(upOut))
+			for scanner.Scan() {
+				fields := strings.Fields(scanner.Text())
+				if len(fields) >= 1 {
+					updates[fields[0]] = true
+				}
+			}
+		}
 
-		out, err := cmd.Output()
-		if err != nil {
-			return packageErrMsg{
-				Bin:  bin,
-				Args: args,
-				Err:  err,
+		// 2. Collect all installed packages (`pacman -Qq`)
+		installedSet := make(map[string]bool)
+		qqCmd := exec.Command("pacman", "-Qq")
+		qqCmd.Env = append(os.Environ(), "LC_ALL=C")
+		if qqOut, err := qqCmd.Output(); err == nil {
+			scanner := bufio.NewScanner(bytes.NewReader(qqOut))
+			for scanner.Scan() {
+				if name := strings.TrimSpace(scanner.Text()); name != "" {
+					installedSet[name] = true
+				}
+			}
+		}
+
+		// 3. Collect installed package descriptions (`expac -Q "%n\t%d"`) for search filtering
+		localDesc := make(map[string]string)
+		expacQ := exec.Command("expac", "-Q", "%n\t%d")
+		expacQ.Env = append(os.Environ(), "LC_ALL=C")
+		if eqOut, err := expacQ.Output(); err == nil {
+			scanner := bufio.NewScanner(bytes.NewReader(eqOut))
+			for scanner.Scan() {
+				if name, desc, ok := strings.Cut(scanner.Text(), "\t"); ok {
+					localDesc[name] = desc
+				}
 			}
 		}
 
 		var packages []Package
-		scanner := bufio.NewScanner(bytes.NewReader(out))
-		for scanner.Scan() {
-			fields := strings.Fields(scanner.Text())
-			if len(fields) >= 2 {
+		seen := make(map[string]bool)
+
+		// 4. Collect official repo packages (`expac -S "%r\t%n\t%d"`)
+		expacS := exec.Command("expac", "-S", "%r\t%n\t%d")
+		expacS.Env = append(os.Environ(), "LC_ALL=C")
+		if esOut, err := expacS.Output(); err == nil {
+			scanner := bufio.NewScanner(bytes.NewReader(esOut))
+			for scanner.Scan() {
+				parts := strings.SplitN(scanner.Text(), "\t", 3)
+				if len(parts) < 3 {
+					continue
+				}
+				repo, name, desc := parts[0], parts[1], parts[2]
+				if seen[name] {
+					continue
+				}
 				packages = append(packages, Package{
-					Name:    fields[0],
-					Version: fields[1],
+					Name:        name,
+					Description: desc,
+					Repo:        repo,
+					IsAUR:       false,
+					IsInstalled: installedSet[name],
+					HasUpdate:   updates[name],
 				})
+				seen[name] = true
+			}
+		} else {
+			// Fallback to `pacman -Slq` if expac is unavailable
+			slCmd := exec.Command("pacman", "-Slq")
+			slCmd.Env = append(os.Environ(), "LC_ALL=C")
+			slOut, slErr := slCmd.Output()
+			if slErr != nil {
+				return packageErrMsg{Bin: "pacman", Args: []string{"-Slq"}, Err: slErr}
+			}
+			scanner := bufio.NewScanner(bytes.NewReader(slOut))
+			for scanner.Scan() {
+				name := strings.TrimSpace(scanner.Text())
+				if name == "" || seen[name] {
+					continue
+				}
+				packages = append(packages, Package{
+					Name:        name,
+					Description: localDesc[name],
+					Repo:        "repo",
+					IsAUR:       false,
+					IsInstalled: installedSet[name],
+					HasUpdate:   updates[name],
+				})
+				seen[name] = true
 			}
 		}
 
-		return InstalledPackagesMsg{
-			packages,
+		// 5. Collect AUR package names (`yay -Slqa`)
+		aurCmd := exec.Command("yay", "-Slqa")
+		aurCmd.Env = append(os.Environ(), "LC_ALL=C")
+		if aurOut, err := aurCmd.Output(); err == nil {
+			aurScanner := bufio.NewScanner(bytes.NewReader(aurOut))
+			for aurScanner.Scan() {
+				name := strings.TrimSpace(aurScanner.Text())
+				if name == "" || seen[name] {
+					continue
+				}
+				packages = append(packages, Package{
+					Name:        name,
+					Description: localDesc[name],
+					Repo:        "aur",
+					IsAUR:       true,
+					IsInstalled: installedSet[name],
+					HasUpdate:   updates[name],
+				})
+				seen[name] = true
+			}
 		}
+
+		return UnifiedPackagesMsg{Packages: packages}
 	}
 }
 
-// FetchInstalledPackageDetails runs `<bin> -Qi` for specific packages (or all installed packages if none are passed)
-// and returns strongly typed PackageDetails structs.
-func FetchInstalledPackageDetails(bin string, pkgNames ...string) tea.Cmd {
+// FetchPackageDetails queries `-Qi` if installed, or `-Si` if not yet installed.
+func FetchPackageDetails(pkg Package) tea.Cmd {
 	return func() tea.Msg {
-		args := append([]string{"-Qi"}, pkgNames...)
+		flag := "-Si"
+		if pkg.IsInstalled {
+			flag = "-Qi"
+		}
+		bin := "pacman"
+		if pkg.IsAUR {
+			bin = "yay"
+		}
+
+		args := []string{flag, pkg.Name}
 		cmd := exec.Command(bin, args...)
 		cmd.Env = append(os.Environ(), "LC_ALL=C")
 
 		out, err := cmd.Output()
 		if err != nil {
-			return packageErrMsg{
-				bin,
-				args,
-				err,
-			}
+			return packageErrMsg{Bin: bin, Args: args, Err: err}
 		}
 
 		blocks := strings.Split(strings.TrimSpace(string(out)), "\n\n")
@@ -162,35 +162,61 @@ func FetchInstalledPackageDetails(bin string, pkgNames ...string) tea.Cmd {
 			if len(raw) == 0 {
 				continue
 			}
-
-			details := PackageDetails{
-				Name:          raw["Name"],
-				Version:       raw["Version"],
-				Description:   raw["Description"],
-				Architecture:  raw["Architecture"],
-				URL:           raw["URL"],
-				Licenses:      parseSpaceList(raw["Licenses"]),
-				Groups:        parseSpaceList(raw["Groups"]),
-				Provides:      parseSpaceList(raw["Provides"]),
-				DependsOn:     parseSpaceList(raw["Depends On"]),
-				OptionalDeps:  parseOptionalDeps(raw["Optional Deps"]),
-				RequiredBy:    parseSpaceList(raw["Required By"]),
-				OptionalFor:   parseSpaceList(raw["Optional For"]),
-				ConflictsWith: parseSpaceList(raw["Conflicts With"]),
-				Replaces:      parseSpaceList(raw["Replaces"]),
-				InstalledSize: raw["Installed Size"],
-				Packager:      raw["Packager"],
-				BuildDate:     raw["Build Date"],
-				InstallDate:   raw["Install Date"],
-				InstallReason: raw["Install Reason"],
-				InstallScript: raw["Install Script"],
-				ValidatedBy:   parseSpaceList(raw["Validated By"]),
-			}
-			results = append(results, details)
+			results = append(results, mapRawToDetails(raw))
 		}
 
-		return PackageDetailsMsg{
-			results,
+		return PackageDetailsMsg{Details: results}
+	}
+}
+
+// runInTerminalPopup spawns a floating Ghostty terminal window running the given yay arguments,
+// waits for the window to close, and returns any resulting error.
+func runInTerminalPopup(title string, yayArgs ...string) error {
+	shellCmd := `yay "$@"; status=$?; if [ $status -ne 0 ]; then echo ""; read -p "Command failed (exit $status). Press Enter to close..."; fi; exit $status`
+
+	args := append([]string{
+		"--class=tui-popup",
+		"--title=" + title,
+		"-e",
+		"sh", "-c", shellCmd, "--",
+	}, yayArgs...)
+
+	cmd := exec.Command("ghostty", args...)
+	return cmd.Run()
+}
+
+// InstallPackageCmd opens a floating terminal popup to run `yay -S <pkg>`.
+func InstallPackageCmd(pkgName string) tea.Cmd {
+	return func() tea.Msg {
+		err := runInTerminalPopup("Install "+pkgName, "-S", pkgName)
+		return PackageInstalledMsg{
+			Name: pkgName,
+			Err:  err,
+		}
+	}
+}
+
+// SystemUpgradeCmd opens a floating terminal popup to run `yay -Syu`.
+func SystemUpgradeCmd() tea.Cmd {
+	return func() tea.Msg {
+		err := runInTerminalPopup("System Upgrade", "-Syu")
+		return SystemUpgradedMsg{
+			Err: err,
+		}
+	}
+}
+
+// RemovePackageCmd opens a floating terminal popup to run `yay -R` or `yay -Rns`.
+func RemovePackageCmd(pkgName string, withDeps bool) tea.Cmd {
+	flag := "-R"
+	if withDeps {
+		flag = "-Rns"
+	}
+	return func() tea.Msg {
+		err := runInTerminalPopup("Remove "+pkgName, flag, pkgName)
+		return PackageRemovedMsg{
+			Name: pkgName,
+			Err:  err,
 		}
 	}
 }

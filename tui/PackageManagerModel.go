@@ -9,16 +9,17 @@ import (
 )
 
 type PackageManagerModel struct {
-	Bin               string // "yay" or "pacman"
 	AllPackages       []Package
-	InstalledPackages []Package
+	InstalledPackages []Package // Active filtered list displayed in the left pane
 	SelectedPackage   int
 	SelectedDetails   *PackageDetails
+	DetailsCache      map[string]PackageDetails
 	Loading           bool
-	FilterAUR         bool
+	PopupActive       bool
+	Mode              FilterMode
 	Searching         bool
 	SearchQuery       string
-	Status            string // e.g. "READY", "LOADING", "DISCONNECTED"
+	Status            string
 	Height            int
 	Width             int
 	Err               error
@@ -26,51 +27,76 @@ type PackageManagerModel struct {
 
 func NewPackageManagerModel() PackageManagerModel {
 	return PackageManagerModel{
-		Bin:     "yay",
-		Loading: true,
-		Status:  "LOADING",
+		DetailsCache: make(map[string]PackageDetails),
+		Loading:      true,
+		Mode:         FilterAll,
+		Status:       "LOADING REPOS & AUR...",
 	}
 }
 
 func (pm PackageManagerModel) Init() tea.Cmd {
-	bin := pm.Bin
-	if bin == "" {
-		bin = "yay"
-	}
-	return FetchInstalledPackages(bin)
+	return FetchUnifiedPackages()
 }
 
 func (pm PackageManagerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	bin := pm.Bin
-	if bin == "" {
-		bin = "yay"
-	}
-
 	switch msg := msg.(type) {
 	case packageErrMsg:
 		pm.Err = msg.Err
 		pm.Loading = false
-		pm.Status = "DISCONNECTED"
+		pm.Status = "ERROR"
 		return pm, nil
 
-	case InstalledPackagesMsg:
+	case UnifiedPackagesMsg:
 		pm.Loading = false
 		pm.Err = nil
-		pm.AllPackages = msg.Package
+		pm.AllPackages = msg.Packages
+		pm.DetailsCache = make(map[string]PackageDetails)
 		pm.applyFilter()
 		pm.updateStatus()
 
 		if len(pm.InstalledPackages) > 0 {
-			return pm, FetchInstalledPackageDetails(bin, pm.InstalledPackages[pm.SelectedPackage].Name)
+			return pm, pm.fetchOrCacheDetails(pm.InstalledPackages[pm.SelectedPackage])
 		}
 		pm.SelectedDetails = nil
 		return pm, nil
 
 	case PackageDetailsMsg:
 		if len(msg.Details) > 0 {
-			pm.SelectedDetails = &msg.Details[0]
+			d := msg.Details[0]
+			pm.SelectedDetails = &d
+			pm.DetailsCache[d.Name] = d
 		}
 		return pm, nil
+
+	case PackageInstalledMsg:
+		pm.PopupActive = false
+		if msg.Err != nil {
+			pm.Status = fmt.Sprintf("INSTALL FAILED: %v", msg.Err)
+			return pm, nil
+		}
+		pm.Loading = true
+		pm.Status = fmt.Sprintf("INSTALLED %s — REFRESHING...", msg.Name)
+		return pm, FetchUnifiedPackages()
+
+	case SystemUpgradedMsg:
+		pm.PopupActive = false
+		if msg.Err != nil {
+			pm.Status = fmt.Sprintf("SYSTEM UPGRADE FAILED: %v", msg.Err)
+			return pm, nil
+		}
+		pm.Loading = true
+		pm.Status = "SYSTEM UPGRADED — REFRESHING..."
+		return pm, FetchUnifiedPackages()
+
+	case PackageRemovedMsg:
+		pm.PopupActive = false
+		if msg.Err != nil {
+			pm.Status = fmt.Sprintf("REMOVE FAILED: %v", msg.Err)
+			return pm, nil
+		}
+		pm.Loading = true
+		pm.Status = fmt.Sprintf("REMOVED %s — REFRESHING...", msg.Name)
+		return pm, FetchUnifiedPackages()
 
 	case tea.WindowSizeMsg:
 		pm.Height = msg.Height
@@ -78,9 +104,16 @@ func (pm PackageManagerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return pm, nil
 
 	case tea.KeyPressMsg:
-		// Handle keystrokes when typing in the search bar
+		// Ignore background keystrokes while the floating terminal popup is open (except Ctrl+C)
+		if pm.PopupActive {
+			if msg.String() == "ctrl+c" {
+				return pm, tea.Quit
+			}
+			return pm, nil
+		}
+
 		if pm.Searching {
-			return pm.handleSearchKey(msg, bin)
+			return pm.handleSearchKey(msg)
 		}
 
 		switch msg.String() {
@@ -97,123 +130,174 @@ func (pm PackageManagerModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				pm.applyFilter()
 				pm.updateStatus()
 				if len(pm.InstalledPackages) > 0 {
-					return pm, FetchInstalledPackageDetails(bin, pm.InstalledPackages[pm.SelectedPackage].Name)
+					return pm, pm.fetchOrCacheDetails(pm.InstalledPackages[pm.SelectedPackage])
 				}
 			}
 
 		case "up", "k":
 			if pm.SelectedPackage > 0 {
 				pm.SelectedPackage--
-				return pm, FetchInstalledPackageDetails(bin, pm.InstalledPackages[pm.SelectedPackage].Name)
+				return pm, pm.fetchOrCacheDetails(pm.InstalledPackages[pm.SelectedPackage])
 			}
 
 		case "down", "j":
 			if pm.SelectedPackage < len(pm.InstalledPackages)-1 {
 				pm.SelectedPackage++
-				return pm, FetchInstalledPackageDetails(bin, pm.InstalledPackages[pm.SelectedPackage].Name)
+				return pm, pm.fetchOrCacheDetails(pm.InstalledPackages[pm.SelectedPackage])
 			}
 
 		case "pgup", "ctrl+u":
 			if len(pm.InstalledPackages) > 0 {
-				pm.SelectedPackage = max(0, pm.SelectedPackage-10)
-				return pm, FetchInstalledPackageDetails(bin, pm.InstalledPackages[pm.SelectedPackage].Name)
+				pm.SelectedPackage = max(0, pm.SelectedPackage-15)
+				return pm, pm.fetchOrCacheDetails(pm.InstalledPackages[pm.SelectedPackage])
 			}
 
 		case "pgdown", "ctrl+d":
 			if len(pm.InstalledPackages) > 0 {
-				pm.SelectedPackage = min(len(pm.InstalledPackages)-1, pm.SelectedPackage+10)
-				return pm, FetchInstalledPackageDetails(bin, pm.InstalledPackages[pm.SelectedPackage].Name)
+				pm.SelectedPackage = min(len(pm.InstalledPackages)-1, pm.SelectedPackage+15)
+				return pm, pm.fetchOrCacheDetails(pm.InstalledPackages[pm.SelectedPackage])
 			}
 
-		case "m":
-			// Toggle between all installed packages (-Q) and AUR/foreign packages (-Qm)
-			pm.FilterAUR = !pm.FilterAUR
-			pm.Loading = true
-			pm.SelectedDetails = nil
-			pm.Status = "LOADING"
-			if pm.FilterAUR {
-				return pm, FetchInstalledPackages(bin, "-m")
+		case "enter":
+			if len(pm.InstalledPackages) > 0 {
+				pkg := pm.InstalledPackages[pm.SelectedPackage]
+				if !pkg.IsInstalled || pkg.HasUpdate {
+					pm.PopupActive = true
+					pm.Status = fmt.Sprintf("INSTALLING %s IN POPUP...", pkg.Name)
+					return pm, InstallPackageCmd(pkg.Name)
+				}
+				pm.Status = fmt.Sprintf("%s is already installed and up to date", pkg.Name)
 			}
-			return pm, FetchInstalledPackages(bin)
+
+		case "A":
+			return pm.setFilterMode(FilterAll)
+
+		case "a":
+			return pm.setFilterMode(FilterAUR)
+
+		case "p":
+			return pm.setFilterMode(FilterPacman)
+
+		case "U":
+			pm.PopupActive = true
+			pm.Status = "RUNNING SYSTEM UPGRADE IN POPUP..."
+			return pm, SystemUpgradeCmd()
+
+		case "u":
+			if pm.Mode == FilterUpdates {
+				return pm.setFilterMode(FilterAll)
+			}
+			return pm.setFilterMode(FilterUpdates)
+
+		case "i":
+			if pm.Mode == FilterInstalled {
+				return pm.setFilterMode(FilterAll)
+			}
+			return pm.setFilterMode(FilterInstalled)
+
+		case "d":
+			if len(pm.InstalledPackages) > 0 {
+				pkg := pm.InstalledPackages[pm.SelectedPackage]
+				if pkg.IsInstalled {
+					pm.PopupActive = true
+					pm.Status = fmt.Sprintf("REMOVING %s IN POPUP...", pkg.Name)
+					return pm, RemovePackageCmd(pkg.Name, false)
+				}
+				pm.Status = fmt.Sprintf("%s is not installed", pkg.Name)
+			}
+
+		case "D":
+			if len(pm.InstalledPackages) > 0 {
+				pkg := pm.InstalledPackages[pm.SelectedPackage]
+				if pkg.IsInstalled {
+					pm.PopupActive = true
+					pm.Status = fmt.Sprintf("REMOVING %s (+ DEPS) IN POPUP...", pkg.Name)
+					return pm, RemovePackageCmd(pkg.Name, true)
+				}
+				pm.Status = fmt.Sprintf("%s is not installed", pkg.Name)
+			}
 
 		case "r":
-			// Refresh current view
 			pm.Loading = true
-			pm.Status = "REFRESHING"
-			if pm.FilterAUR {
-				return pm, FetchInstalledPackages(bin, "-m")
-			}
-			return pm, FetchInstalledPackages(bin)
+			pm.Status = "REFRESHING..."
+			return pm, FetchUnifiedPackages()
 		}
 	}
 
 	return pm, nil
 }
 
-func (pm PackageManagerModel) handleSearchKey(msg tea.KeyPressMsg, bin string) (tea.Model, tea.Cmd) {
+func (pm PackageManagerModel) setFilterMode(mode FilterMode) (tea.Model, tea.Cmd) {
+	pm.Mode = mode
+	pm.applyFilter()
+	pm.updateStatus()
+	if len(pm.InstalledPackages) > 0 {
+		return pm, pm.fetchOrCacheDetails(pm.InstalledPackages[pm.SelectedPackage])
+	}
+	pm.SelectedDetails = nil
+	return pm, nil
+}
+
+func (pm PackageManagerModel) handleSearchKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "ctrl+c":
 		return pm, tea.Quit
 
 	case "enter":
-		// Lock in current filter and return to normal navigation
 		pm.Searching = false
 		return pm, nil
 
 	case "esc":
-		// Cancel search and clear filter
 		pm.Searching = false
 		if pm.SearchQuery != "" {
 			pm.SearchQuery = ""
 			pm.applyFilter()
 			pm.updateStatus()
 			if len(pm.InstalledPackages) > 0 {
-				return pm, FetchInstalledPackageDetails(bin, pm.InstalledPackages[pm.SelectedPackage].Name)
+				return pm, pm.fetchOrCacheDetails(pm.InstalledPackages[pm.SelectedPackage])
 			}
 		}
 		return pm, nil
 
 	case "backspace":
 		if len(pm.SearchQuery) > 0 {
-			// Remove last rune safely for UTF-8
 			runes := []rune(pm.SearchQuery)
 			pm.SearchQuery = string(runes[:len(runes)-1])
-			return pm.onFilterChanged(bin)
+			return pm.onFilterChanged()
 		}
 		return pm, nil
 
 	case "up":
 		if pm.SelectedPackage > 0 {
 			pm.SelectedPackage--
-			return pm, FetchInstalledPackageDetails(bin, pm.InstalledPackages[pm.SelectedPackage].Name)
+			return pm, pm.fetchOrCacheDetails(pm.InstalledPackages[pm.SelectedPackage])
 		}
 		return pm, nil
 
 	case "down":
 		if pm.SelectedPackage < len(pm.InstalledPackages)-1 {
 			pm.SelectedPackage++
-			return pm, FetchInstalledPackageDetails(bin, pm.InstalledPackages[pm.SelectedPackage].Name)
+			return pm, pm.fetchOrCacheDetails(pm.InstalledPackages[pm.SelectedPackage])
 		}
 		return pm, nil
 	}
 
-	// Append typed character(s)
 	if msg.Text != "" {
 		pm.SearchQuery += msg.Text
-		return pm.onFilterChanged(bin)
+		return pm.onFilterChanged()
 	}
 	if key := msg.String(); len(key) == 1 {
 		pm.SearchQuery += key
-		return pm.onFilterChanged(bin)
+		return pm.onFilterChanged()
 	}
 
 	return pm, nil
 }
 
-func (pm PackageManagerModel) onFilterChanged(bin string) (tea.Model, tea.Cmd) {
-	prevSelectedName := ""
+func (pm PackageManagerModel) onFilterChanged() (tea.Model, tea.Cmd) {
+	prevName := ""
 	if pm.SelectedPackage >= 0 && pm.SelectedPackage < len(pm.InstalledPackages) {
-		prevSelectedName = pm.InstalledPackages[pm.SelectedPackage].Name
+		prevName = pm.InstalledPackages[pm.SelectedPackage].Name
 	}
 
 	pm.applyFilter()
@@ -224,63 +308,98 @@ func (pm PackageManagerModel) onFilterChanged(bin string) (tea.Model, tea.Cmd) {
 		return pm, nil
 	}
 
-	newSelectedName := pm.InstalledPackages[pm.SelectedPackage].Name
-	if newSelectedName != prevSelectedName {
-		pm.SelectedDetails = nil
-		return pm, FetchInstalledPackageDetails(bin, newSelectedName)
+	newPkg := pm.InstalledPackages[pm.SelectedPackage]
+	if newPkg.Name != prevName {
+		return pm, pm.fetchOrCacheDetails(newPkg)
 	}
-
 	return pm, nil
+}
+
+func (pm *PackageManagerModel) fetchOrCacheDetails(pkg Package) tea.Cmd {
+	if cached, ok := pm.DetailsCache[pkg.Name]; ok {
+		pm.SelectedDetails = &cached
+		return nil
+	}
+	pm.SelectedDetails = nil
+	return FetchPackageDetails(pkg)
 }
 
 func (pm *PackageManagerModel) applyFilter() {
 	query := strings.ToLower(strings.TrimSpace(pm.SearchQuery))
-	if query == "" {
-		pm.InstalledPackages = pm.AllPackages
-		if pm.SelectedPackage >= len(pm.InstalledPackages) {
-			pm.SelectedPackage = 0
+	filtered := make([]Package, 0, len(pm.AllPackages))
+
+	for _, pkg := range pm.AllPackages {
+		switch pm.Mode {
+		case FilterAUR:
+			if !pkg.IsAUR {
+				continue
+			}
+		case FilterPacman:
+			if pkg.IsAUR {
+				continue
+			}
+		case FilterInstalled:
+			if !pkg.IsInstalled {
+				continue
+			}
+		case FilterUpdates:
+			if !pkg.HasUpdate {
+				continue
+			}
 		}
-		return
+
+		if query != "" && !strings.Contains(strings.ToLower(pkg.Name), query) &&
+			!strings.Contains(strings.ToLower(pkg.Description), query) {
+			continue
+		}
+		filtered = append(filtered, pkg)
 	}
 
-	filtered := make([]Package, 0, len(pm.AllPackages))
-	for _, pkg := range pm.AllPackages {
-		if strings.Contains(strings.ToLower(pkg.Name), query) {
-			filtered = append(filtered, pkg)
-		}
-	}
 	pm.InstalledPackages = filtered
-	pm.SelectedPackage = 0
+	if pm.SelectedPackage >= len(pm.InstalledPackages) {
+		pm.SelectedPackage = 0
+	}
 }
 
 func (pm *PackageManagerModel) updateStatus() {
-	if pm.SearchQuery != "" {
-		pm.Status = fmt.Sprintf("FILTERED (%d/%d)", len(pm.InstalledPackages), len(pm.AllPackages))
-	} else {
-		pm.Status = fmt.Sprintf("READY (%d packages)", len(pm.AllPackages))
+	scope := "ALL [PACMAN + AUR]"
+	switch pm.Mode {
+	case FilterAUR:
+		scope = "AUR ONLY"
+	case FilterPacman:
+		scope = "PACMAN ONLY"
+	case FilterInstalled:
+		scope = "INSTALLED ONLY"
+	case FilterUpdates:
+		scope = "UPDATES AVAILABLE"
 	}
+	pm.Status = fmt.Sprintf("%s | Showing %d / %d", scope, len(pm.InstalledPackages), len(pm.AllPackages))
 }
 
 func (pm PackageManagerModel) View() tea.View {
+	width := max(60, pm.Width)
+	height := max(20, pm.Height)
+	divider := strings.Repeat("─", width)
+
 	var b strings.Builder
 
-	// Header
-	scope := "ALL INSTALLED"
-	if pm.FilterAUR {
-		scope = "AUR / FOREIGN (-Qm)"
-	}
-	fmt.Fprintf(&b, "Package Control Surface [%s] | Status: %s\n", scope, pm.Status)
+	// Header + Legend
+	fmt.Fprintf(&b, "%sPackage Source%s | %s  (%sInstalled%s • %sUpdate Available%s • %s%s%sAUR)\n",
+		ansiBold, ansiReset, pm.Status,
+		ansiPink, ansiReset,
+		ansiPurple, ansiReset,
+		ansiBlue, archLogo, ansiReset)
 
-	// Search bar row
+	// Search bar
 	if pm.Searching {
-		fmt.Fprintf(&b, "Filter: /%s█  (Enter: keep • Esc: clear)\n", pm.SearchQuery)
+		fmt.Fprintf(&b, "Search: /%s█  (Enter: keep • Esc: clear)\n", pm.SearchQuery)
 	} else if pm.SearchQuery != "" {
-		fmt.Fprintf(&b, "Filter: /%s  (/: edit • Esc: clear)\n", pm.SearchQuery)
+		fmt.Fprintf(&b, "Search: /%s  (/: edit • Esc: clear)\n", pm.SearchQuery)
 	} else {
-		b.WriteString("Filter: (press '/' to search)\n")
+		b.WriteString("Search: (press '/' to filter packages)\n")
 	}
 
-	b.WriteString(strings.Repeat("─", max(40, pm.Width)) + "\n")
+	b.WriteString(divider + "\n")
 
 	if pm.Err != nil {
 		fmt.Fprintf(&b, "\nError: %v\n\nPress 'r' to retry or 'q' to quit.\n", pm.Err)
@@ -290,24 +409,33 @@ func (pm PackageManagerModel) View() tea.View {
 	}
 
 	if pm.Loading {
-		b.WriteString("\nQuerying package database...\n")
+		b.WriteString("\nLoading official repositories and AUR index...\n")
 		v := tea.NewView(b.String())
 		v.AltScreen = true
 		return v
 	}
 
 	if len(pm.InstalledPackages) == 0 {
-		fmt.Fprintf(&b, "\nNo packages matching %q.\n", pm.SearchQuery)
+		if pm.Mode == FilterUpdates && pm.SearchQuery == "" {
+			b.WriteString("\nAll packages are up to date.\n")
+		} else {
+			fmt.Fprintf(&b, "\nNo packages matching %q.\n", pm.SearchQuery)
+		}
 		v := tea.NewView(b.String())
 		v.AltScreen = true
 		return v
 	}
 
-	// Calculate visible rows for the scrollable list (account for 6 header/footer lines)
-	visibleRows := pm.Height - 6
-	if visibleRows < 5 {
-		visibleRows = 15
+	// Side-by-side split: left pane (package names only), right pane (full details)
+	// Header/search/dividers/footer consume 5 lines total
+	visibleRows := max(6, height-5)
+
+	leftWidth := 34
+	if width < 85 {
+		leftWidth = width / 3
 	}
+	// Right pane width after leftWidth + " │ " (3 chars)
+	rightWidth := max(24, width-leftWidth-3)
 
 	start := 0
 	if pm.SelectedPackage >= visibleRows {
@@ -315,25 +443,14 @@ func (pm PackageManagerModel) View() tea.View {
 	}
 	end := min(len(pm.InstalledPackages), start+visibleRows)
 
-	// Split layout: left column (package list), right column (details)
-	leftWidth := 42
-	if pm.Width > 0 && pm.Width < 90 {
-		leftWidth = pm.Width / 2
-	}
-
-	detailLines := pm.renderDetailsLines()
+	detailLines := pm.renderDetailsLines(rightWidth)
 
 	for row := 0; row < visibleRows; row++ {
 		pkgIdx := start + row
 		var leftCol string
 		if pkgIdx < end {
 			pkg := pm.InstalledPackages[pkgIdx]
-			cursor := "  "
-			if pkgIdx == pm.SelectedPackage {
-				cursor = "> "
-			}
-			entry := fmt.Sprintf("%s%-24s %s", cursor, truncate(pkg.Name, 24), truncate(pkg.Version, 12))
-			leftCol = padRight(entry, leftWidth)
+			leftCol = renderLeftPaneRow(pkg, pkgIdx == pm.SelectedPackage, leftWidth)
 		} else {
 			leftCol = strings.Repeat(" ", leftWidth)
 		}
@@ -347,61 +464,10 @@ func (pm PackageManagerModel) View() tea.View {
 	}
 
 	// Footer
-	b.WriteString(strings.Repeat("─", max(40, pm.Width)) + "\n")
-	b.WriteString("/: search • ↑/↓ j/k: navigate • m: toggle AUR/All • r: refresh • q: quit")
+	b.WriteString(divider + "\n")
+	b.WriteString("/: search • enter: install • A: all • a: AUR • p: pacman • i: installed • u: updates • U: upgrade • d/D: remove/with-dependencies • r: refresh • q: quit")
 
 	v := tea.NewView(b.String())
 	v.AltScreen = true
 	return v
-}
-
-func (pm PackageManagerModel) renderDetailsLines() []string {
-	if pm.SelectedDetails == nil {
-		return []string{"Loading package details..."}
-	}
-
-	d := pm.SelectedDetails
-	lines := []string{
-		fmt.Sprintf("Name:         %s", d.Name),
-		fmt.Sprintf("Version:      %s", d.Version),
-		fmt.Sprintf("Description:  %s", d.Description),
-		fmt.Sprintf("Architecture: %s", d.Architecture),
-		fmt.Sprintf("URL:          %s", d.URL),
-		fmt.Sprintf("Licenses:     %s", strings.Join(d.Licenses, ", ")),
-		fmt.Sprintf("Size:         %s", d.InstalledSize),
-		fmt.Sprintf("Install Date: %s", d.InstallDate),
-		fmt.Sprintf("Reason:       %s", d.InstallReason),
-		fmt.Sprintf("Depends On:   %s", formatSlice(d.DependsOn)),
-		fmt.Sprintf("Required By:  %s", formatSlice(d.RequiredBy)),
-	}
-
-	if len(d.OptionalDeps) > 0 {
-		lines = append(lines, "Optional Deps:")
-		for _, opt := range d.OptionalDeps {
-			lines = append(lines, "  • "+opt)
-		}
-	}
-
-	return lines
-}
-
-func formatSlice(items []string) string {
-	if len(items) == 0 {
-		return "None"
-	}
-	return strings.Join(items, ", ")
-}
-
-func truncate(s string, maxLen int) string {
-	if maxLen <= 3 || len(s) <= maxLen {
-		return s
-	}
-	return s[:maxLen-3] + "..."
-}
-
-func padRight(s string, width int) string {
-	if len(s) >= width {
-		return s[:width]
-	}
-	return s + strings.Repeat(" ", width-len(s))
 }
