@@ -11,16 +11,16 @@ import (
 )
 
 type packageErrMsg struct {
-	Bin  string
-	Args []string
-	Err  error
+	Bin  string   `json:"bin"`
+	Args []string `json:"args"`
+	Err  error    `json:"err"`
 }
 
 type InstalledPackagesMsg struct {
-	Package []InstalledPackage
+	Package []Package `json:"package"`
 }
 
-type InstalledPackage struct {
+type Package struct {
 	Name    string `json:"name"`
 	Version string `json:"version"`
 }
@@ -50,7 +50,7 @@ type PackageDetails struct {
 }
 
 type PackageDetailsMsg struct {
-	Details []PackageDetails
+	Details []PackageDetails `json:"details"`
 }
 
 // parseKeyValueBlock parses a single pacman/yay -Qi output block into a flat key-value map.
@@ -119,12 +119,12 @@ func FetchInstalledPackages(bin string, flags ...string) tea.Cmd {
 			}
 		}
 
-		var packages []InstalledPackage
+		var packages []Package
 		scanner := bufio.NewScanner(bytes.NewReader(out))
 		for scanner.Scan() {
 			fields := strings.Fields(scanner.Text())
 			if len(fields) >= 2 {
-				packages = append(packages, InstalledPackage{
+				packages = append(packages, Package{
 					Name:    fields[0],
 					Version: fields[1],
 				})
